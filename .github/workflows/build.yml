@@ -1,0 +1,67 @@
+name: Build OneDisk (Windows & Android)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test-go-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+      - name: Run Go core tests
+        working-directory: native/core
+        run: go test -race -v ./...
+
+  build-windows:
+    needs: test-go-core
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Generate Windows runner
+        working-directory: native/flutter_app
+        run: flutter create . --platforms=windows --project-name onedisk_app
+      - name: Build Windows Setup & Portable
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          ./native/installers/windows/build-windows.ps1 -Version "0.1.0"
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: onedisk-windows
+          path: native/dist/OneDisk-*
+
+  build-android:
+    needs: test-go-core
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Generate Android runner
+        working-directory: native/flutter_app
+        run: flutter create . --platforms=android --org app.onedisk --project-name onedisk_app
+      - name: Build Android APK
+        working-directory: native/flutter_app
+        run: flutter build apk --release --build-name="0.1.0" --build-number="${{ github.run_number }}"
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: onedisk-android-apk
+          path: native/flutter_app/build/app/outputs/flutter-apk/app-release.apk
