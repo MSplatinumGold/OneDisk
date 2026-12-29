@@ -1,11 +1,16 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
+	"strings"
 
 	"onedisk/pkg/config"
 	"onedisk/pkg/journal"
@@ -16,8 +21,14 @@ import (
 	"onedisk/pkg/webdav"
 )
 
-// Entry point for the local Go core daemon.
-// Serves local IPC API for Flutter (Windows + Android) and optional WebDAV fallback mount.
+const listenAddr = "127.0.0.1:41920"
+
+func newID(prefix string) string {
+	b := make([]byte, 6)
+	_, _ = rand.Read(b)
+	return prefix + "-" + hex.EncodeToString(b)
+}
+
 func main() {
 	exePath, _ := os.Executable()
 	dataDir := config.ResolveDataDir(filepath.Dir(exePath))
@@ -28,52 +39,354 @@ func main() {
 		log.Fatalf("не удалось загрузить настройки из %s: %v", cfgPath, err)
 	}
 	if migrated {
-		log.Printf("Настройки успешно обновлены до версии %d (резервная копия сохранена в config.json.bak)", cfg.SchemaVersion)
+		log.Printf("Настройки обновлены до версии %d (резервная копия в config.json.bak)", cfg.SchemaVersion)
 	}
 	j, err := journal.Open(filepath.Join(dataDir, "journal.json"))
 	if err != nil {
 		log.Fatalf("не удалось открыть журнал передач: %v", err)
 	}
-	_ = secrets.NewMemoryStore() // Заменяется на wincred (Windows) / Android Keystore при релизной сборке.
+	vault, err := secrets.OpenEncryptedStore(dataDir)
+	if err != nil {
+		log.Fatalf("не удалось открыть защищённое хранилище паролей: %v", err)
+	}
 
 	registry := providers.NewRegistry()
 	for _, svc := range []provider.ServiceType{
 		provider.ServiceYandex,
 		provider.ServiceMailRu,
+		provider.ServiceKoofr,
+		provider.ServicePCloud,
+		provider.ServiceBox,
+		provider.ServiceNextcloud,
+		provider.ServiceWebDAV,
+	} {
+		registry.Register(svc, providers.NewWebDAVAdapter)
+	}
+	for _, svc := range []provider.ServiceType{
 		provider.ServiceGoogle,
 		provider.ServiceOneDrive,
 		provider.ServiceDropbox,
+		provider.ServiceMEGA,
+		provider.ServiceMTS,
+		provider.ServiceTeraBox,
 		provider.ServiceS3,
-		provider.ServiceWebDAV,
 		provider.ServiceFTP,
-		provider.ServiceNextcloud,
 	} {
 		registry.Register(svc, providers.NewRcloneAdapter)
 	}
 	registry.Register(provider.ServiceSber, providers.NewSberAdapter)
 
 	mgr := manager.New(cfg, j)
-	if pending := mgr.PendingRecovery(); len(pending) > 0 {
-		log.Printf("Найдено незавершённых задач после прошлого запуска: %d (ждём решения пользователя)", len(pending))
+	for _, acct := range cfg.Accounts {
+		secret := ""
+		if acct.SecretRef != "" {
+			if s, err := vault.Get(acct.SecretRef); err == nil {
+				secret = s
+			}
+		}
+		if p, err := registry.Build(acct, secret); err == nil {
+			mgr.RegisterAccount(acct, p)
+		}
+	}
+
+	persist := func() error {
+		return config.SaveAtomic(cfgPath, mgr.Config())
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/health", func(w http.ResponseWriter, _ *http.Request) {
+		cur := mgr.Config()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":           "ok",
-			"max_memory_mb":    cfg.MaxMemoryMB,
+			"data_dir":         dataDir,
+			"max_memory_mb":    cur.MaxMemoryMB,
 			"cache_bytes":      mgr.CacheUsedBytes(),
 			"pending_recovery": len(mgr.PendingRecovery()),
+			"dav_url":          "http://" + listenAddr + "/dav",
 		})
 	})
 
+	mux.HandleFunc("/api/config", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			writeJSON(w, http.StatusOK, mgr.Config())
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "нужен GET или POST")
+			return
+		}
+		var patch struct {
+			Hierarchy       *config.HierarchyMode    `json:"hierarchy"`
+			MountMode       *config.MountMode        `json:"mount_mode"`
+			Theme           *string                  `json:"theme"`
+			AutoStart       *bool                    `json:"auto_start"`
+			MinimizeToTray  *bool                    `json:"minimize_to_tray"`
+			SpeedLimitKBs   *int                     `json:"speed_limit_kbs"`
+			StreamMedia     *bool                    `json:"stream_media"`
+			Thumbnails      *bool                    `json:"thumbnails"`
+			DefaultConflict *provider.ConflictPolicy `json:"default_conflict"`
+			DefaultDelete   *provider.DeletePolicy   `json:"default_delete"`
+			GlobalProxy     *provider.ProxyConfig    `json:"global_proxy"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+			writeErr(w, http.StatusBadRequest, "некорректный JSON")
+			return
+		}
+		updated := mgr.UpdateSettings(func(c *config.AppConfig) {
+			if patch.Hierarchy != nil {
+				c.Hierarchy = *patch.Hierarchy
+			}
+			if patch.MountMode != nil {
+				c.MountMode = *patch.MountMode
+			}
+			if patch.Theme != nil {
+				c.Theme = *patch.Theme
+			}
+			if patch.AutoStart != nil {
+				c.AutoStart = *patch.AutoStart
+			}
+			if patch.MinimizeToTray != nil {
+				c.MinimizeToTray = *patch.MinimizeToTray
+			}
+			if patch.SpeedLimitKBs != nil {
+				c.SpeedLimitKBs = *patch.SpeedLimitKBs
+			}
+			if patch.StreamMedia != nil {
+				c.Cache.StreamMedia = *patch.StreamMedia
+			}
+			if patch.Thumbnails != nil {
+				c.Cache.Thumbnails = *patch.Thumbnails
+			}
+			if patch.DefaultConflict != nil {
+				c.DefaultConflict = *patch.DefaultConflict
+			}
+			if patch.DefaultDelete != nil {
+				c.DefaultDelete = *patch.DefaultDelete
+			}
+			if patch.GlobalProxy != nil {
+				c.GlobalProxy = *patch.GlobalProxy
+			}
+		})
+		if err := persist(); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, updated)
+	})
+
 	mux.HandleFunc("/api/accounts", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, mgr.Statuses(r.Context()))
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, http.StatusOK, mgr.Statuses(r.Context()))
+		case http.MethodPost:
+			var body struct {
+				Service        provider.ServiceType    `json:"service"`
+				FolderName     string                  `json:"folder_name"`
+				GroupPath      string                  `json:"group_path"`
+				DriveID        string                  `json:"drive_id"`
+				Endpoint       string                  `json:"endpoint"`
+				Username       string                  `json:"username"`
+				Password       string                  `json:"password"`
+				ReadOnly       bool                    `json:"read_only"`
+				DeletePolicy   provider.DeletePolicy   `json:"delete_policy"`
+				ConflictPolicy provider.ConflictPolicy `json:"conflict_policy"`
+				Proxy          provider.ProxyConfig    `json:"proxy"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				writeErr(w, http.StatusBadRequest, "некорректный JSON")
+				return
+			}
+			folder := strings.TrimSpace(body.FolderName)
+			if folder == "" || strings.ContainsAny(folder, `/\:*?"<>|`) {
+				writeErr(w, http.StatusBadRequest, "укажите корректное имя папки (без \\ / : * ? \" < > |)")
+				return
+			}
+			driveID := strings.TrimSpace(body.DriveID)
+			if driveID == "" {
+				driveID = "drv-z"
+			}
+			endpoint := strings.TrimSpace(body.Endpoint)
+			if endpoint == "" {
+				endpoint = providers.PresetEndpoint(body.Service)
+			}
+			id := newID("acc")
+			secretRef := "acct:" + id
+			delPol := body.DeletePolicy
+			if delPol == "" {
+				delPol = mgr.Config().DefaultDelete
+			}
+			confPol := body.ConflictPolicy
+			if confPol == "" {
+				confPol = mgr.Config().DefaultConflict
+			}
+			acct := config.AccountConfig{
+				ID:             id,
+				Service:        body.Service,
+				AuthMode:       provider.AuthAppPassword,
+				LoginHint:      strings.TrimSpace(body.Username),
+				Endpoint:       endpoint,
+				Username:       strings.TrimSpace(body.Username),
+				FolderName:     folder,
+				GroupPath:      strings.TrimSpace(body.GroupPath),
+				DriveID:        driveID,
+				Enabled:        true,
+				Hidden:         false,
+				ReadOnly:       body.ReadOnly,
+				ConflictPolicy: confPol,
+				DeletePolicy:   delPol,
+				Proxy:          body.Proxy,
+				SecretRef:      secretRef,
+			}
+			prov, err := registry.Build(acct, body.Password)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if body.Password != "" {
+				if err := vault.Set(secretRef, body.Password); err != nil {
+					writeErr(w, http.StatusInternalServerError, "не удалось сохранить пароль: "+err.Error())
+					return
+				}
+			}
+			mgr.RegisterAccount(acct, prov)
+			if err := persist(); err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusCreated, map[string]any{
+				"id":      acct.ID,
+				"account": acct,
+			})
+		default:
+			writeErr(w, http.StatusMethodNotAllowed, "нужен GET или POST")
+		}
+	})
+
+	mux.HandleFunc("/api/accounts/update", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "нужен POST")
+			return
+		}
+		var body struct {
+			AccountID      string                   `json:"account_id"`
+			FolderName     *string                  `json:"folder_name"`
+			GroupPath      *string                  `json:"group_path"`
+			Endpoint       *string                  `json:"endpoint"`
+			Username       *string                  `json:"username"`
+			Password       *string                  `json:"password"`
+			Enabled        *bool                    `json:"enabled"`
+			Hidden         *bool                    `json:"hidden"`
+			ReadOnly       *bool                    `json:"read_only"`
+			DeletePolicy   *provider.DeletePolicy   `json:"delete_policy"`
+			ConflictPolicy *provider.ConflictPolicy `json:"conflict_policy"`
+			Proxy          *provider.ProxyConfig    `json:"proxy"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, "некорректный JSON")
+			return
+		}
+		acct, ok := mgr.AccountConfigByID(body.AccountID)
+		if !ok {
+			writeErr(w, http.StatusNotFound, "аккаунт не найден")
+			return
+		}
+		if body.FolderName != nil && strings.TrimSpace(*body.FolderName) != acct.FolderName {
+			if err := mgr.RenameFolder(acct.ID, *body.FolderName); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			acct.FolderName = strings.TrimSpace(*body.FolderName)
+		}
+		if body.GroupPath != nil {
+			acct.GroupPath = strings.TrimSpace(*body.GroupPath)
+		}
+		if body.Endpoint != nil {
+			acct.Endpoint = strings.TrimSpace(*body.Endpoint)
+		}
+		if body.Username != nil {
+			acct.Username = strings.TrimSpace(*body.Username)
+			acct.LoginHint = acct.Username
+		}
+		if body.Enabled != nil {
+			acct.Enabled = *body.Enabled
+		}
+		if body.Hidden != nil {
+			acct.Hidden = *body.Hidden
+		}
+		if body.ReadOnly != nil {
+			acct.ReadOnly = *body.ReadOnly
+		}
+		if body.DeletePolicy != nil {
+			acct.DeletePolicy = *body.DeletePolicy
+		}
+		if body.ConflictPolicy != nil {
+			acct.ConflictPolicy = *body.ConflictPolicy
+		}
+		if body.Proxy != nil {
+			acct.Proxy = *body.Proxy
+		}
+		secret := ""
+		if body.Password != nil && *body.Password != "" {
+			if acct.SecretRef == "" {
+				acct.SecretRef = "acct:" + acct.ID
+			}
+			if err := vault.Set(acct.SecretRef, *body.Password); err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			secret = *body.Password
+		} else if acct.SecretRef != "" {
+			if s, err := vault.Get(acct.SecretRef); err == nil {
+				secret = s
+			}
+		}
+		prov, err := registry.Build(acct, secret)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		mgr.RegisterAccount(acct, prov)
+		if err := persist(); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, acct)
+	})
+
+	mux.HandleFunc("/api/accounts/delete", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "нужен POST")
+			return
+		}
+		var body struct {
+			AccountID string `json:"account_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, "некорректный JSON")
+			return
+		}
+		acct, ok := mgr.AccountConfigByID(body.AccountID)
+		if !ok {
+			writeErr(w, http.StatusNotFound, "аккаунт не найден")
+			return
+		}
+		if err := mgr.RemoveAccount(body.AccountID); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if acct.SecretRef != "" {
+			_ = vault.Delete(acct.SecretRef)
+		}
+		if err := persist(); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 	})
 
 	mux.HandleFunc("/api/accounts/rename", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
-			http.Error(w, "нужен POST", http.StatusMethodNotAllowed)
+			writeErr(w, http.StatusMethodNotAllowed, "нужен POST")
 			return
 		}
 		var body struct {
@@ -81,14 +394,93 @@ func main() {
 			NewName   string `json:"new_name"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			http.Error(w, "некорректный JSON", http.StatusBadRequest)
+			writeErr(w, http.StatusBadRequest, "некорректный JSON")
 			return
 		}
 		if err := mgr.RenameFolder(body.AccountID, body.NewName); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		_ = persist()
 		writeJSON(w, http.StatusOK, map[string]string{"status": "renamed"})
+	})
+
+	mux.HandleFunc("/api/files", func(w http.ResponseWriter, r *http.Request) {
+		p := path.Clean("/" + strings.TrimSpace(r.URL.Query().Get("path")))
+		if p == "/" {
+			writeJSON(w, http.StatusOK, mgr.ListRoot("drv-z"))
+			return
+		}
+		entries, err := mgr.ListDir(r.Context(), p)
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, entries)
+	})
+
+	mux.HandleFunc("/api/files/mkdir", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "нужен POST")
+			return
+		}
+		var body struct {
+			Path string `json:"path"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, "некорректный JSON")
+			return
+		}
+		if err := mgr.Mkdir(r.Context(), body.Path); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]string{"status": "created"})
+	})
+
+	mux.HandleFunc("/api/files/delete", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "нужен POST")
+			return
+		}
+		var body struct {
+			Path string `json:"path"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, "некорректный JSON")
+			return
+		}
+		if err := mgr.DeleteFile(r.Context(), body.Path); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+	})
+
+	mux.HandleFunc("/api/files/upload", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "нужен POST")
+			return
+		}
+		var body struct {
+			LocalFile  string `json:"local_file"`
+			RemotePath string `json:"remote_path"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, "некорректный JSON")
+			return
+		}
+		data, err := os.ReadFile(body.LocalFile)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("не удалось прочитать файл: %v", err))
+			return
+		}
+		entry, err := mgr.WriteFile(r.Context(), body.RemotePath, data)
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, entry)
 	})
 
 	mux.HandleFunc("/api/search", func(w http.ResponseWriter, r *http.Request) {
@@ -100,26 +492,113 @@ func main() {
 		})
 	})
 
+	mux.HandleFunc("/api/duplicates", func(w http.ResponseWriter, r *http.Request) {
+		groups, warnings := mgr.FindDuplicates(r.Context())
+		writeJSON(w, http.StatusOK, map[string]any{
+			"groups":   groups,
+			"warnings": warnings,
+		})
+	})
+
+	mux.HandleFunc("/api/recovery", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, mgr.PendingRecovery())
+	})
+
+	mux.HandleFunc("/api/recovery/dismiss", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "нужен POST")
+			return
+		}
+		var body struct {
+			TaskID string `json:"task_id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mgr.DismissRecovery(body.TaskID)
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+
+	mux.HandleFunc("/api/mount/status", func(w http.ResponseWriter, r *http.Request) {
+		letter := normalizeLetter(r.URL.Query().Get("letter"))
+		writeJSON(w, http.StatusOK, map[string]any{
+			"letter":  letter,
+			"mounted": isDriveMounted(letter),
+			"dav_url": "http://" + listenAddr + "/dav",
+		})
+	})
+
+	mux.HandleFunc("/api/mount/toggle", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "нужен POST")
+			return
+		}
+		var body struct {
+			Letter string `json:"letter"`
+			Mount  bool   `json:"mount"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, "некорректный JSON")
+			return
+		}
+		letter := normalizeLetter(body.Letter)
+		davURL := "http://" + listenAddr + "/dav"
+		if body.Mount {
+			if err := mountVirtualDrive(letter, davURL); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		} else {
+			if err := unmountVirtualDrive(letter); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"letter":  letter,
+			"mounted": isDriveMounted(letter),
+			"dav_url": davURL,
+		})
+	})
+
+	mux.HandleFunc("/api/mount/open", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "нужен POST")
+			return
+		}
+		var body struct {
+			Letter string `json:"letter"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		letter := normalizeLetter(body.Letter)
+		if err := openInExplorer(letter); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "opened"})
+	})
+
 	mux.HandleFunc("/api/cache/clear", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
-			http.Error(w, "нужен POST", http.StatusMethodNotAllowed)
+			writeErr(w, http.StatusMethodNotAllowed, "нужен POST")
 			return
 		}
 		mgr.ClearCache()
 		writeJSON(w, http.StatusOK, map[string]string{"status": "cleared"})
 	})
 
-	// Локальный WebDAV-сервер для монтирования диска без драйвера WinFsp (только localhost).
 	dav := webdav.NewServer("drv-z", mgr)
+	mux.Handle("/dav", http.StripPrefix("/dav", dav.Handler()))
 	mux.Handle("/dav/", http.StripPrefix("/dav", dav.Handler()))
 
-	addr := "127.0.0.1:41920"
-	log.Printf("Ядро «Единый Диск» запущено локально: http://%s (WebDAV: http://%s/dav/)", addr, addr)
-	log.Fatal(http.ListenAndServe(addr, mux))
+	log.Printf("Ядро «Единый Диск» запущено: http://%s (WebDAV: http://%s/dav/)", listenAddr, listenAddr)
+	log.Fatal(http.ListenAndServe(listenAddr, mux))
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": msg})
 }

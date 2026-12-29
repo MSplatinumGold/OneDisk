@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 import 'models/drive_models.dart';
+import 'screens/account_dialogs.dart';
 import 'screens/files_screen.dart';
 import 'screens/settings_screen.dart';
 import 'screens/transfers_screen.dart';
+import 'services/core_api_client.dart';
 
 void main() {
   runApp(const OneDiskApp());
@@ -43,9 +45,7 @@ class _OneDiskAppState extends State<OneDiskApp> {
       home: MainShell(
         onToggleTheme: () {
           setState(() {
-            _themeMode = _themeMode == ThemeMode.dark
-                ? ThemeMode.light
-                : ThemeMode.dark;
+            _themeMode = _themeMode == ThemeMode.dark ? ThemeMode.light : ThemeMode.dark;
           });
         },
       ),
@@ -62,115 +62,337 @@ class MainShell extends StatefulWidget {
 }
 
 class _MainShellState extends State<MainShell> {
+  final CoreApiClient _api = CoreApiClient();
   int _index = 0;
+  bool _startingCore = true;
+  bool _coreReady = false;
+  bool _loadingAccounts = false;
+  String _dataDir = '';
+  String _davUrl = 'http://127.0.0.1:41920/dav';
+  String _driveLetter = 'Z:';
+  bool _mountedDrive = false;
+  List<ConnectedFolder> _folders = [];
 
-  final List<ConnectedFolder> _folders = [
-    ConnectedFolder(
-      id: 'ya-1',
-      service: CloudService.yandex,
-      folderName: 'Яндекс Работа',
-      groupName: 'Работа',
-      driveLetter: 'Z:',
-      usedGb: 142,
-      totalGb: 200,
-      state: AccountState.online,
-    ),
-    ConnectedFolder(
-      id: 'mail-1',
-      service: CloudService.mailru,
-      folderName: 'Семейные фото',
-      groupName: 'Личное',
-      driveLetter: 'Z:',
-      usedGb: 64,
-      totalGb: 100,
-      state: AccountState.online,
-    ),
-    ConnectedFolder(
-      id: 'sber-1',
-      service: CloudService.sber,
-      folderName: 'Сбер Документы',
-      groupName: 'Личное',
-      driveLetter: 'Z:',
-      usedGb: 11,
-      totalGb: 30,
-      state: AccountState.expired,
-    ),
-  ];
+  @override
+  void initState() {
+    super.initState();
+    _bootstrap();
+  }
+
+  Future<void> _bootstrap() async {
+    setState(() => _startingCore = true);
+    final ok = await _api.ensureCoreRunning();
+    if (!mounted) return;
+    setState(() {
+      _coreReady = ok;
+      _startingCore = false;
+    });
+    if (ok) {
+      await _refreshAll();
+    }
+  }
+
+  Future<void> _refreshAll() async {
+    setState(() => _loadingAccounts = true);
+    try {
+      final health = await _api.health();
+      final accounts = await _api.listAccounts();
+      final mount = await _api.mountStatus(_driveLetter);
+      if (!mounted) return;
+      setState(() {
+        _dataDir = (health['data_dir'] ?? '').toString();
+        _davUrl = (health['dav_url'] ?? _davUrl).toString();
+        _folders = accounts;
+        _mountedDrive = mount['mounted'] == true;
+        _loadingAccounts = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _loadingAccounts = false);
+      _showMessage('Ошибка связи с локальным ядром: $e');
+    }
+  }
 
   void _showMessage(String text) {
+    if (!mounted) return;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(SnackBar(content: Text(text)));
   }
 
-  Future<void> _renameFolderDialog(ConnectedFolder folder) async {
-    final controller = TextEditingController(text: folder.folderName);
-    final result = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Переименовать папку'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          decoration: const InputDecoration(labelText: 'Новое имя (поддержка кириллицы)'),
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Отмена')),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, controller.text.trim()),
-            child: const Text('Сохранить'),
-          ),
-        ],
-      ),
-    );
-    controller.dispose();
-    if (result != null && result.isNotEmpty) {
-      setState(() => folder.folderName = result);
-      _showMessage('Папка переименована в «$result» без перезапуска');
+  Future<void> _addAccount() async {
+    final res = await showAddAccountDialog(context);
+    if (res == null) return;
+    try {
+      await _api.addAccount(
+        service: res.service,
+        folderName: res.folderName,
+        groupPath: res.groupPath,
+        endpoint: res.endpoint,
+        username: res.username,
+        password: res.password,
+        readOnly: res.readOnly,
+      );
+      await _refreshAll();
+      _showMessage('Диск «${res.folderName}» добавлен');
+    } catch (e) {
+      _showMessage('Не удалось добавить диск: $e');
+    }
+  }
+
+  Future<void> _editAccount(ConnectedFolder folder) async {
+    final action = await showEditAccountDialog(context, folder);
+    if (action == null) return;
+    try {
+      if (action.deleteAccount) {
+        await _api.deleteAccount(folder.id);
+        await _refreshAll();
+        _showMessage('Аккаунт «${folder.folderName}» удалён');
+        return;
+      }
+      await _api.updateAccount(
+        accountId: folder.id,
+        folderName: action.folderName,
+        groupPath: action.groupPath,
+        endpoint: action.endpoint,
+        username: action.username,
+        password: action.password,
+        enabled: action.enabled,
+        hidden: action.hidden,
+        readOnly: action.readOnly,
+        deletePolicy: action.deletePolicy,
+        conflictPolicy: action.conflictPolicy,
+      );
+      await _refreshAll();
+      _showMessage('Настройки сохранены');
+    } catch (e) {
+      _showMessage('Ошибка сохранения: $e');
+    }
+  }
+
+  Future<void> _toggleMount(String letter, bool mount) async {
+    try {
+      final res = await _api.toggleMount(letter: letter, mount: mount);
+      if (!mounted) return;
+      setState(() {
+        _driveLetter = (res['letter'] ?? letter).toString();
+        _mountedDrive = res['mounted'] == true;
+      });
+      _showMessage(
+        _mountedDrive
+            ? 'Диск $_driveLetter подключён в Проводнике'
+            : 'Диск $_driveLetter отключён',
+      );
+    } catch (e) {
+      _showMessage(e.toString());
+    }
+  }
+
+  Future<void> _openExplorer(String letter) async {
+    try {
+      await _api.openInExplorer(letter);
+    } catch (e) {
+      _showMessage('Не удалось открыть Проводник: $e');
+    }
+  }
+
+  String _stateLabel(AccountState st) {
+    switch (st) {
+      case AccountState.online:
+        return 'В сети';
+      case AccountState.expired:
+        return 'Нужен вход';
+      case AccountState.disabled:
+        return 'Отключён';
+      case AccountState.offline:
+        return 'Нет доступа';
     }
   }
 
   Widget _buildDrivesTab() {
-    return ListView.separated(
-      padding: const EdgeInsets.all(16),
-      itemCount: _folders.length,
-      separatorBuilder: (_, __) => const SizedBox(height: 10),
-      itemBuilder: (context, i) {
-        final f = _folders[i];
-        return ListTile(
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-          tileColor: Theme.of(context).colorScheme.surface,
-          leading: const Icon(Icons.folder_rounded),
-          title: Text(f.folderName),
-          subtitle: Text(
-            '${f.service.label} · ${f.usedGb.toInt()} из ${f.totalGb.toInt()} ГБ · ${f.driveLetter}'
-            '${f.readOnly ? ' · Только чтение' : ''}',
-          ),
-          trailing: Wrap(
-            spacing: 4,
+    if (_startingCore) {
+      return const Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            CircularProgressIndicator(),
+            SizedBox(height: 12),
+            Text('Запуск локального ядра onedisk-core…'),
+          ],
+        ),
+      );
+    }
+    if (!_coreReady) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
             children: [
-              if (f.state == AccountState.expired)
-                TextButton(
-                  onPressed: () {
-                    setState(() => f.state = AccountState.online);
-                    _showMessage('Аккаунт «${f.folderName}» переподключён');
-                  },
-                  child: const Text('Войти'),
-                ),
-              IconButton(
-                icon: const Icon(Icons.edit_outlined),
-                tooltip: 'Переименовать',
-                onPressed: () => _renameFolderDialog(f),
+              const Icon(Icons.error_outline, size: 42),
+              const SizedBox(height: 10),
+              const Text(
+                'Не удалось запустить локальное ядро onedisk-core.exe.\nУбедитесь, что оно лежит в той же папке, что и onedisk_app.exe.',
+                textAlign: TextAlign.center,
               ),
-              IconButton(
-                icon: Icon(f.readOnly ? Icons.lock : Icons.lock_open_outlined),
-                tooltip: 'Только чтение',
-                onPressed: () => setState(() => f.readOnly = !f.readOnly),
+              const SizedBox(height: 14),
+              FilledButton.icon(
+                onPressed: _bootstrap,
+                icon: const Icon(Icons.refresh),
+                label: const Text('Повторить запуск'),
               ),
             ],
           ),
-        );
-      },
+        ),
+      );
+    }
+
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Wrap(
+              spacing: 10,
+              runSpacing: 10,
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(_mountedDrive ? Icons.check_circle_outline : Icons.storage_outlined),
+                    const SizedBox(width: 8),
+                    DropdownButton<String>(
+                      value: _driveLetter,
+                      underline: const SizedBox.shrink(),
+                      items: const [
+                        DropdownMenuItem(value: 'Z:', child: Text('Диск Z:')),
+                        DropdownMenuItem(value: 'W:', child: Text('Диск W:')),
+                        DropdownMenuItem(value: 'X:', child: Text('Диск X:')),
+                        DropdownMenuItem(value: 'Y:', child: Text('Диск Y:')),
+                      ],
+                      onChanged: (v) async {
+                        if (v == null) return;
+                        setState(() => _driveLetter = v);
+                        await _refreshAll();
+                      },
+                    ),
+                    const SizedBox(width: 8),
+                    Text(_mountedDrive ? 'Подключён в Windows' : 'Не подключён'),
+                  ],
+                ),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton.tonalIcon(
+                      onPressed: () => _toggleMount(_driveLetter, !_mountedDrive),
+                      icon: Icon(_mountedDrive ? Icons.eject : Icons.add_to_drive),
+                      label: Text(_mountedDrive ? 'Отключить $_driveLetter' : 'Подключить $_driveLetter'),
+                    ),
+                    if (_mountedDrive)
+                      OutlinedButton.icon(
+                        onPressed: () => _openExplorer(_driveLetter),
+                        icon: const Icon(Icons.folder_open),
+                        label: const Text('Открыть'),
+                      ),
+                    FilledButton.icon(
+                      onPressed: _addAccount,
+                      icon: const Icon(Icons.add),
+                      label: const Text('Добавить диск'),
+                    ),
+                    IconButton(
+                      onPressed: _refreshAll,
+                      tooltip: 'Обновить статусы',
+                      icon: const Icon(Icons.refresh),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 14),
+        if (_loadingAccounts && _folders.isEmpty)
+          const Padding(
+            padding: EdgeInsets.all(32),
+            child: Center(child: CircularProgressIndicator()),
+          )
+        else if (_folders.isEmpty)
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(28),
+              child: Column(
+                children: [
+                  const Icon(Icons.cloud_queue_outlined, size: 48),
+                  const SizedBox(height: 10),
+                  const Text(
+                    'У вас пока нет подключённых облачных дисков',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    'Нажмите «Добавить диск», чтобы подключить реальный Яндекс.Диск, Облако Mail.ru, Koofr, pCloud, Box или свой WebDAV/Nextcloud.',
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 16),
+                  FilledButton.icon(
+                    onPressed: _addAccount,
+                    icon: const Icon(Icons.add),
+                    label: const Text('Добавить первый диск'),
+                  ),
+                ],
+              ),
+            ),
+          )
+        else
+          for (final f in _folders)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: ListTile(
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                tileColor: Theme.of(context).colorScheme.surface,
+                leading: const Icon(Icons.folder_rounded),
+                title: Text(f.folderName),
+                subtitle: Text(
+                  [
+                    f.service.label,
+                    if (f.groupName.isNotEmpty) f.groupName,
+                    _stateLabel(f.state),
+                    if (f.totalBytes > 0) '${formatBytes(f.usedBytes)} из ${formatBytes(f.totalBytes)}',
+                    if (f.readOnly) 'Только чтение',
+                    if (f.hidden) 'Скрыт',
+                    if (f.error.isNotEmpty && f.state != AccountState.online) f.error,
+                  ].join(' · '),
+                ),
+                trailing: Wrap(
+                  spacing: 4,
+                  children: [
+                    IconButton(
+                      icon: Icon(f.readOnly ? Icons.lock : Icons.lock_open_outlined),
+                      tooltip: 'Только чтение',
+                      onPressed: () async {
+                        try {
+                          await _api.updateAccount(accountId: f.id, readOnly: !f.readOnly);
+                          await _refreshAll();
+                        } catch (e) {
+                          _showMessage('Ошибка: $e');
+                        }
+                      },
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.tune),
+                      tooltip: 'Настроить аккаунт',
+                      onPressed: () => _editAccount(f),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+      ],
     );
   }
 
@@ -186,9 +408,18 @@ class _MainShellState extends State<MainShell> {
 
     final pages = [
       _buildDrivesTab(),
-      FilesScreen(folders: _folders, onShowMessage: _showMessage),
-      TransfersScreen(onShowMessage: _showMessage),
-      SettingsScreen(onShowMessage: _showMessage),
+      FilesScreen(api: _api, folders: _folders, onShowMessage: _showMessage),
+      TransfersScreen(api: _api, onShowMessage: _showMessage),
+      SettingsScreen(
+        api: _api,
+        dataDir: _dataDir,
+        davUrl: _davUrl,
+        driveLetter: _driveLetter,
+        mountedDrive: _mountedDrive,
+        onToggleMount: _toggleMount,
+        onOpenExplorer: _openExplorer,
+        onShowMessage: _showMessage,
+      ),
     ];
 
     final body = pages[_index];

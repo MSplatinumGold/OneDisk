@@ -61,6 +61,7 @@ func LoadOrMigrate(path string) (AppConfig, bool, error) {
 	_ = json.Unmarshal(raw, &probe)
 
 	cfg := defaults
+	recoveredFromBak := false
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		// Если основной файл повреждён (например, отключение питания), пробуем .bak.
 		bakRaw, bakErr := os.ReadFile(path + ".bak")
@@ -70,6 +71,7 @@ func LoadOrMigrate(path string) (AppConfig, bool, error) {
 		if err2 := json.Unmarshal(bakRaw, &cfg); err2 != nil {
 			return defaults, false, err2
 		}
+		recoveredFromBak = true
 	}
 
 	migrated := probe.SchemaVersion < CurrentSchemaVersion
@@ -93,9 +95,9 @@ func LoadOrMigrate(path string) (AppConfig, bool, error) {
 	}
 	cfg.SchemaVersion = CurrentSchemaVersion
 
-	if migrated {
-		if err := SaveAtomic(path, cfg); err != nil {
-			return cfg, true, err
+	if migrated || recoveredFromBak {
+		if err := saveAtomic(path, cfg, !recoveredFromBak); err != nil {
+			return cfg, migrated, err
 		}
 	}
 	return cfg, migrated, nil
@@ -103,6 +105,10 @@ func LoadOrMigrate(path string) (AppConfig, bool, error) {
 
 // SaveAtomic keeps a .bak copy of the previous config and writes atomically via temp file + rename.
 func SaveAtomic(path string, cfg AppConfig) error {
+	return saveAtomic(path, cfg, true)
+}
+
+func saveAtomic(path string, cfg AppConfig, updateBackup bool) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
@@ -111,8 +117,10 @@ func SaveAtomic(path string, cfg AppConfig) error {
 	if err != nil {
 		return err
 	}
-	if old, err := os.ReadFile(path); err == nil && len(old) > 0 {
-		_ = os.WriteFile(path+".bak", old, 0o600)
+	if updateBackup {
+		if old, err := os.ReadFile(path); err == nil && len(old) > 0 {
+			_ = os.WriteFile(path+".bak", old, 0o600)
+		}
 	}
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {

@@ -32,7 +32,8 @@ func (s *Server) Handler() http.Handler {
 		switch r.Method {
 		case http.MethodOptions:
 			w.Header().Set("DAV", "1, 2")
-			w.Header().Set("Allow", "OPTIONS, PROPFIND, GET, HEAD, PUT, DELETE, MKCOL")
+			w.Header().Set("MS-Author-Via", "DAV")
+			w.Header().Set("Allow", "OPTIONS, PROPFIND, GET, HEAD, PUT, DELETE, MKCOL, LOCK, UNLOCK")
 			w.WriteHeader(http.StatusOK)
 		case "PROPFIND":
 			s.handlePropfind(w, r)
@@ -44,6 +45,10 @@ func (s *Server) Handler() http.Handler {
 			s.handleMkcol(w, r)
 		case http.MethodDelete:
 			s.handleDelete(w, r)
+		case "LOCK":
+			s.handleLock(w, r)
+		case "UNLOCK":
+			w.WriteHeader(http.StatusNoContent)
 		default:
 			http.Error(w, "метод не поддерживается", http.StatusMethodNotAllowed)
 		}
@@ -76,6 +81,20 @@ type prop struct {
 	DisplayName   string       `xml:"D:displayname"`
 	ResourceType  resourceType `xml:"D:resourcetype"`
 	ContentLength string       `xml:"D:getcontentlength,omitempty"`
+	LastModified  string       `xml:"D:getlastmodified,omitempty"`
+}
+
+func (s *Server) handleLock(w http.ResponseWriter, r *http.Request) {
+	token := "opaquelocktoken:onedisk-local"
+	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+	w.Header().Set("Lock-Token", "<"+token+">")
+	w.WriteHeader(http.StatusOK)
+	_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?>
+<D:prop xmlns:D="DAV:"><D:lockdiscovery><D:activelock>
+<D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope>
+<D:depth>Infinity</D:depth><D:timeout>Second-3600</D:timeout>
+<D:locktoken><D:href>%s</D:href></D:locktoken>
+</D:activelock></D:lockdiscovery></D:prop>`, token)
 }
 
 func (s *Server) handlePropfind(w http.ResponseWriter, r *http.Request) {
@@ -124,6 +143,10 @@ func (s *Server) handlePropfind(w http.ResponseWriter, r *http.Request) {
 					resType = resourceType{Collection: &collection{}}
 					length = ""
 				}
+				modTime := ""
+				if !e.ModTime.IsZero() {
+					modTime = e.ModTime.UTC().Format(http.TimeFormat)
+				}
 				ms.Responses = append(ms.Responses, response{
 					Href: encodeHref(path.Join(reqPath, e.Name), e.IsDir),
 					Propstat: propstat{
@@ -131,6 +154,7 @@ func (s *Server) handlePropfind(w http.ResponseWriter, r *http.Request) {
 							DisplayName:   e.Name,
 							ResourceType:  resType,
 							ContentLength: length,
+							LastModified:  modTime,
 						},
 						Status: "HTTP/1.1 200 OK",
 					},

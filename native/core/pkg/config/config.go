@@ -39,6 +39,8 @@ type AccountConfig struct {
 	Service        provider.ServiceType    `json:"service"`
 	AuthMode       provider.AuthMode       `json:"auth_mode"`
 	LoginHint      string                  `json:"login_hint"`
+	Endpoint       string                  `json:"endpoint,omitempty"`
+	Username       string                  `json:"username,omitempty"`
 	FolderName     string                  `json:"folder_name"`     // Произвольное имя папки (поддержка кириллицы)
 	GroupPath      string                  `json:"group_path"`      // Для вложенной иерархии, например "Работа"
 	DriveID        string                  `json:"drive_id"`        // К какому виртуальному диску подключён

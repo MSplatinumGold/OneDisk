@@ -116,6 +116,79 @@ func (m *Manager) SetHidden(accountID string, hidden bool) error {
 	return provider.ErrNotFound
 }
 
+func (m *Manager) SetEnabled(accountID string, enabled bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.cfg.Accounts {
+		if m.cfg.Accounts[i].ID == accountID {
+			m.cfg.Accounts[i].Enabled = enabled
+			return nil
+		}
+	}
+	return provider.ErrNotFound
+}
+
+func (m *Manager) RemoveAccount(accountID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	idx := -1
+	for i := range m.cfg.Accounts {
+		if m.cfg.Accounts[i].ID == accountID {
+			idx = i
+			break
+		}
+	}
+	if idx == -1 {
+		return provider.ErrNotFound
+	}
+	m.cfg.Accounts = append(m.cfg.Accounts[:idx], m.cfg.Accounts[idx+1:]...)
+	delete(m.providers, accountID)
+	return nil
+}
+
+func (m *Manager) Config() config.AppConfig {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	clone := m.cfg
+	clone.Accounts = append([]config.AccountConfig(nil), m.cfg.Accounts...)
+	clone.Drives = append([]config.VirtualDrive(nil), m.cfg.Drives...)
+	return clone
+}
+
+func (m *Manager) UpdateSettings(fn func(cfg *config.AppConfig)) config.AppConfig {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	fn(&m.cfg)
+	clone := m.cfg
+	clone.Accounts = append([]config.AccountConfig(nil), m.cfg.Accounts...)
+	clone.Drives = append([]config.VirtualDrive(nil), m.cfg.Drives...)
+	return clone
+}
+
+func (m *Manager) AccountConfigByID(accountID string) (config.AccountConfig, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, a := range m.cfg.Accounts {
+		if a.ID == accountID {
+			return a, true
+		}
+	}
+	return config.AccountConfig{}, false
+}
+
+func (m *Manager) DismissRecovery(taskID string) {
+	if m.journal == nil {
+		return
+	}
+	if taskID == "" {
+		for _, t := range m.journal.PendingForRecovery() {
+			_ = m.journal.Remove(t.ID)
+		}
+		return
+	}
+	_ = m.journal.Remove(taskID)
+}
+
 // Statuses returns account health independently: one expired account never blocks the others.
 func (m *Manager) Statuses(ctx context.Context) []AccountStatus {
 	m.mu.RLock()
