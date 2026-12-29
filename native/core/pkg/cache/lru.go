@@ -19,7 +19,12 @@ type LRUCache struct {
 	entries  map[string]*list.Element
 }
 
+const maxMemoryCacheBytes int64 = 64 * 1024 * 1024 // 64 МБ жёсткий потолок кэша в ОЗУ
+
 func NewLRU(maxBytes int64) *LRUCache {
+	if maxBytes <= 0 || maxBytes > maxMemoryCacheBytes {
+		maxBytes = maxMemoryCacheBytes
+	}
 	return &LRUCache{
 		maxBytes: maxBytes,
 		order:    list.New(),

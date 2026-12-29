@@ -81,6 +81,7 @@ type Entry struct {
 	Size        int64
 	ModTime     time.Time
 	SHA256      string
+	ETag        string
 	HasThumb    bool
 	AccountID   string
 	AccountName string

@@ -36,10 +36,24 @@ Compress-Archive -Force -Path (Join-Path $PortableDir "*") -DestinationPath $Por
 Write-Host "Готово: $PortableZip"
 
 # Если установлен Inno Setup (ISCC.exe) — собираем установщик OneDisk-Setup.exe
-$iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
-if ($iscc) {
-    Write-Host "Сборка установщика Inno Setup..."
-    & $iscc.Path "/DMyAppVersion=$Version" (Join-Path $PSScriptRoot "OneDisk.iss")
+$isccPath = $null
+$isccCmd = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+if ($isccCmd) {
+    $isccPath = $isccCmd.Path
+} else {
+    foreach ($candidate in @(
+        "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+        "C:\Program Files\Inno Setup 6\ISCC.exe"
+    )) {
+        if (Test-Path $candidate) {
+            $isccPath = $candidate
+            break
+        }
+    }
+}
+if ($isccPath) {
+    Write-Host "Сборка установщика Inno Setup ($isccPath)..."
+    & $isccPath "/DMyAppVersion=$Version" (Join-Path $PSScriptRoot "OneDisk.iss")
 } else {
     Write-Host "Inno Setup не найден — для сборки .exe-установщика установите Inno Setup 6+ и запустите: ISCC.exe installers\windows\OneDisk.iss"
 }

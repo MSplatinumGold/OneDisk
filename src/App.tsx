@@ -206,13 +206,14 @@ export default function App() {
               ? sch.dayLimitMbps
               : sch.nightLimitMbps
             : settings.speedLimitMbps;
-          const speedCap = effectiveCap > 0 ? Math.min(t.speedMbps, effectiveCap) : t.speedMbps;
+          const nominalSpeed = 12;
+          const speedCap = effectiveCap > 0 ? effectiveCap : nominalSpeed;
           const step = t.sizeMb < 50 ? 6 : 1.8;
-          const next = Math.min(100, t.progress + step * (speedCap > 0 ? Math.max(0.5, speedCap / 12) : 1));
+          const next = Math.min(100, t.progress + step * Math.max(0.5, speedCap / 12));
           if (next >= 100) {
             return { ...t, progress: 100, status: 'done', speedMbps: 0 };
           }
-          return { ...t, progress: next, speedMbps: speedCap || 8.5 };
+          return { ...t, progress: next, speedMbps: speedCap };
         });
       });
     }, 900);

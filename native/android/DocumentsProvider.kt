@@ -43,7 +43,7 @@ class OneDiskDocumentsProvider : DocumentsProvider() {
         result.newRow().apply {
             add(Root.COLUMN_ROOT_ID, "onedisk-root")
             add(Root.COLUMN_MIME_TYPES, "*/*")
-            add(Root.COLUMN_FLAGS, Root.FLAG_SUPPORTS_SEARCH or Root.FLAG_SUPPORTS_CREATE)
+            add(Root.COLUMN_FLAGS, Root.FLAG_SUPPORTS_SEARCH)
             add(Root.COLUMN_TITLE, "Единый Диск")
             add(Root.COLUMN_SUMMARY, "Все подключённые облака")
             add(Root.COLUMN_DOCUMENT_ID, "/")
@@ -60,7 +60,11 @@ class OneDiskDocumentsProvider : DocumentsProvider() {
             add(Document.COLUMN_DISPLAY_NAME, if (documentId == "/") "Единый Диск" else documentId.substringAfterLast('/'))
             add(Document.COLUMN_LAST_MODIFIED, System.currentTimeMillis())
             // Корень строго Read-Only: запрещаем создание файлов вне папок-облаков.
-            add(Document.COLUMN_FLAGS, if (documentId == "/") 0 else Document.FLAG_DIR_SUPPORTS_CREATE)
+            add(
+                Document.COLUMN_FLAGS,
+                if (documentId == "/") 0
+                else Document.FLAG_DIR_SUPPORTS_CREATE or Document.FLAG_SUPPORTS_DELETE or Document.FLAG_SUPPORTS_RENAME
+            )
             add(Document.COLUMN_SIZE, 0L)
         }
         return result
@@ -73,6 +77,27 @@ class OneDiskDocumentsProvider : DocumentsProvider() {
     ): Cursor {
         // Делегируется в Go-ядро onedisk.aar -> listDir(parentDocumentId).
         return MatrixCursor(projection ?: defaultDocumentColumns)
+    }
+
+    override fun createDocument(parentDocumentId: String, mimeType: String, displayName: String): String {
+        if (parentDocumentId == "/") {
+            throw SecurityException("Корень диска доступен только для чтения")
+        }
+        throw UnsupportedOperationException("Подключите обёртку onedisk.aar (gomobile) для создания файлов")
+    }
+
+    override fun deleteDocument(documentId: String) {
+        if (documentId == "/" || !documentId.substring(1).contains('/')) {
+            throw SecurityException("Нельзя удалить корень облачного диска")
+        }
+        throw UnsupportedOperationException("Подключите обёртку onedisk.aar (gomobile) для удаления файлов")
+    }
+
+    override fun renameDocument(documentId: String, displayName: String): String {
+        if (documentId == "/" || !documentId.substring(1).contains('/')) {
+            throw SecurityException("Переименование папки-облака выполняется в настройках приложения")
+        }
+        throw UnsupportedOperationException("Подключите обёртку onedisk.aar (gomobile) для переименования файлов")
     }
 
     override fun openDocument(

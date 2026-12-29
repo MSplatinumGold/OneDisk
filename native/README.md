@@ -45,10 +45,10 @@ go test -race -v ./...
 5. Для **установщика** упакуйте папку релиза через NSIS или Inno Setup (шаблон запуска CI находится в `ci/build-windows-android.yml`).
 
 ## Как собрать под Android
-1. Соберите Go-ядро в библиотеку `.aar` через `gomobile`:
+1. Соберите Go-ядро в библиотеку `.aar` через `gomobile` (для привязки используйте отдельный пакет-обёртку на примитивных типах и JSON-строках, например `./pkg/mobilebridge`, так как `gomobile` не поддерживает `context.Context`, слайсы структур и коллбэки из `pkg/manager`):
    ```bash
    cd core
-   gomobile bind -target=android -o ../flutter_app/android/app/libs/onedisk.aar ./pkg/manager
+   gomobile bind -target=android -o ../flutter_app/android/app/libs/onedisk.aar ./pkg/mobilebridge
    ```
 2. Подключите `android/DocumentsProvider.kt` в проект Flutter Android и зарегистрируйте его в `AndroidManifest.xml`.
 3. Соберите APK:

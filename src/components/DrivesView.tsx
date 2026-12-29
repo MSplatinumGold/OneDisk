@@ -198,6 +198,26 @@ export function DrivesView({
 
       {/* Секции папок */}
       <div className="space-y-6">
+        {filtered.length === 0 && (
+          <div className="rounded-2xl border border-[#E5E9F0] bg-white px-6 py-10 text-center dark:border-[#263140] dark:bg-[#18202B]">
+            <p className="text-sm font-medium text-[#151B26] dark:text-[#ECF1F7]">
+              Ничего не найдено по выбранным фильтрам
+            </p>
+            <p className="mt-1 text-xs text-[#5A6577] dark:text-[#96A4B7]">
+              Попробуйте сбросить фильтр диска или региона.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setFilterDrive('all');
+                setFilterRegion('all');
+              }}
+              className="mt-4 rounded-xl border border-[#D7DEE8] px-4 py-2 text-xs font-medium text-[#151B26] hover:bg-[#F4F6F9] dark:border-[#313E50] dark:text-[#ECF1F7] dark:hover:bg-[#222C3A]"
+            >
+              Сбросить фильтры
+            </button>
+          </div>
+        )}
         {Object.entries(grouped).map(([groupName, list]) => (
           <section key={groupName} className="space-y-2">
             <div className="flex items-center justify-between px-1">

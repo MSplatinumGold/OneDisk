@@ -53,7 +53,9 @@ func Open(path string) (*Journal, error) {
 	if err == nil && len(raw) > 0 {
 		var list []Task
 		if err := json.Unmarshal(raw, &list); err != nil {
-			return nil, err
+			// Сохраняем повреждённый журнал для диагностики, но не блокируем запуск программы.
+			_ = os.Rename(path, path+".corrupt")
+			return j, nil
 		}
 		for _, t := range list {
 			j.tasks[t.ID] = t

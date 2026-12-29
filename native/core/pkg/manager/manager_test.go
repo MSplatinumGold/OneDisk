@@ -179,3 +179,30 @@ func TestFindDuplicatesAcrossClouds(t *testing.T) {
 		t.Fatalf("ожидали 1 группу из 2 дубликатов, получили %d (warnings=%d)", len(dups), len(warnings))
 	}
 }
+
+func TestNestedCloudRootIsProtected(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Hierarchy = config.HierarchyNested
+	mgr := manager.New(cfg, nil)
+
+	ya := mockcloud.New("ya-1", provider.ServiceYandex, 10*1024*1024)
+	mgr.RegisterAccount(config.AccountConfig{
+		ID:         "ya-1",
+		Service:    provider.ServiceYandex,
+		FolderName: "Яндекс Работа",
+		GroupPath:  "Работа/2026",
+		DriveID:    "drv-z",
+		Enabled:    true,
+	}, ya)
+
+	if err := mgr.DeleteFile(context.Background(), "/Работа/2026/Яндекс Работа"); !errors.Is(err, provider.ErrRootWriteBlock) {
+		t.Fatalf("ожидали ErrRootWriteBlock при удалении корня облака во вложенной группе, получили %v", err)
+	}
+	if err := mgr.Mkdir(context.Background(), "/Работа/2026/Яндекс Работа"); !errors.Is(err, provider.ErrRootWriteBlock) {
+		t.Fatalf("ожидали ErrRootWriteBlock при создании корня облака во вложенной группе, получили %v", err)
+	}
+	entries, err := mgr.ListDir(context.Background(), "/Работа")
+	if err != nil || len(entries) != 1 || entries[0].Name != "2026" {
+		t.Fatalf("ожидали подгруппу 2026 внутри /Работа, получили %+v (err=%v)", entries, err)
+	}
+}

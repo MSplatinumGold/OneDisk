@@ -39,6 +39,16 @@ export function EditAccountModal({
     onClose();
   };
 
+  const trimmedName = current.folderName.trim();
+  const invalidName =
+    trimmedName.length === 0 || /[\\/:*?"<>|]/.test(trimmedName);
+
+  const handleSave = () => {
+    if (invalidName) return;
+    onSave({ ...current, folderName: trimmedName, group: current.group.trim() });
+    handleClose();
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]" role="dialog" aria-modal="true">
       <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-[#E5E9F0] bg-white shadow-2xl dark:border-[#263140] dark:bg-[#18202B]">
@@ -68,6 +78,11 @@ export function EditAccountModal({
                 onChange={(e) => patch({ folderName: e.target.value })}
                 className="w-full rounded-xl border border-[#D7DEE8] bg-white px-3 py-2 text-sm text-[#151B26] focus:border-[#1677E8] focus:outline-none dark:border-[#313E50] dark:bg-[#0F141B] dark:text-[#ECF1F7]"
               />
+              {invalidName && (
+                <span className="mt-1 block text-[11px] text-[#DC2626]">
+                  Укажите имя без символов \ / : * ? &quot; &lt; &gt; |
+                </span>
+              )}
             </label>
             <label className="block">
               <span className="mb-1 block text-xs font-medium text-[#5A6577] dark:text-[#96A4B7]">
@@ -213,11 +228,9 @@ export function EditAccountModal({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  onSave(current);
-                  handleClose();
-                }}
-                className="whitespace-nowrap shrink-0 rounded-xl bg-[#1677E8] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1266CA] dark:bg-[#3B96FF] dark:text-[#081320]"
+                disabled={invalidName}
+                onClick={handleSave}
+                className="whitespace-nowrap shrink-0 rounded-xl bg-[#1677E8] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1266CA] disabled:opacity-50 dark:bg-[#3B96FF] dark:text-[#081320]"
               >
                 Сохранить
               </button>

@@ -3,6 +3,7 @@ package manager
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"onedisk/pkg/provider"
 )
@@ -10,28 +11,48 @@ import (
 type DuplicateGroup struct {
 	SHA256    string
 	SizeBytes int64
+	MatchMode string // "sha256" | "name_size"
 	Entries   []provider.Entry
 }
 
-// FindDuplicates scans all healthy enabled cloud accounts and groups files with identical SHA-256 hashes.
+// FindDuplicates scans all healthy enabled cloud accounts (recursively) and groups identical files.
+// Uses SHA-256 + size when the provider exposes hashes; falls back to name + size for WebDAV clouds.
 func (m *Manager) FindDuplicates(ctx context.Context) ([]DuplicateGroup, []string) {
 	all, warnings := m.Search(ctx, "")
-	buckets := make(map[string][]provider.Entry)
+	type bucket struct {
+		mode    string
+		entries []provider.Entry
+	}
+	buckets := make(map[string]*bucket)
 	for _, e := range all {
-		if e.IsDir || e.SHA256 == "" {
+		if e.IsDir || e.Size <= 0 {
 			continue
 		}
-		key := fmt.Sprintf("%s:%d", e.SHA256, e.Size)
-		buckets[key] = append(buckets[key], e)
+		var key string
+		var mode string
+		if e.SHA256 != "" {
+			key = fmt.Sprintf("sha:%s:%d", e.SHA256, e.Size)
+			mode = "sha256"
+		} else {
+			key = fmt.Sprintf("ns:%s:%d", strings.ToLower(strings.TrimSpace(e.Name)), e.Size)
+			mode = "name_size"
+		}
+		b, ok := buckets[key]
+		if !ok {
+			b = &bucket{mode: mode}
+			buckets[key] = b
+		}
+		b.entries = append(b.entries, e)
 	}
 
 	var groups []DuplicateGroup
-	for _, list := range buckets {
-		if len(list) >= 2 {
+	for _, b := range buckets {
+		if len(b.entries) >= 2 {
 			groups = append(groups, DuplicateGroup{
-				SHA256:    list[0].SHA256,
-				SizeBytes: list[0].Size,
-				Entries:   list,
+				SHA256:    b.entries[0].SHA256,
+				SizeBytes: b.entries[0].Size,
+				MatchMode: b.mode,
+				Entries:   b.entries,
 			})
 		}
 	}

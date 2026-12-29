@@ -3,7 +3,9 @@
 ; и настройки в %LOCALAPPDATA%\OneDisk и Windows Credential Manager НЕ удаляются.
 
 #define MyAppName "Единый Диск"
-#define MyAppVersion "0.1.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "0.1.0"
+#endif
 #define MyAppExeName "onedisk_app.exe"
 #define MyCoreExeName "onedisk-core.exe"
 

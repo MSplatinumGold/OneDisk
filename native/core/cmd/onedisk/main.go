@@ -1,16 +1,24 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
+	"time"
 
 	"onedisk/pkg/config"
 	"onedisk/pkg/journal"
@@ -77,6 +85,12 @@ func main() {
 	registry.Register(provider.ServiceSber, providers.NewSberAdapter)
 
 	mgr := manager.New(cfg, j)
+	buildWithGlobalProxy := func(acct config.AccountConfig, secret string) (provider.StorageProvider, error) {
+		effective := acct
+		effective.Proxy = mgr.EffectiveProxy(acct)
+		return registry.Build(effective, secret)
+	}
+
 	for _, acct := range cfg.Accounts {
 		secret := ""
 		if acct.SecretRef != "" {
@@ -84,14 +98,22 @@ func main() {
 				secret = s
 			}
 		}
-		if p, err := registry.Build(acct, secret); err == nil {
-			mgr.RegisterAccount(acct, p)
+		p, err := buildWithGlobalProxy(acct, secret)
+		if err != nil {
+			// Никогда не теряем аккаунт из config.json при временной ошибке инициализации.
+			log.Printf("Предупреждение: аккаунт %s (%s) сохранён, но не инициализирован: %v", acct.FolderName, acct.Service, err)
+			mgr.RegisterAccountOnly(acct)
+			continue
 		}
+		mgr.RegisterAccount(acct, p)
 	}
 
 	persist := func() error {
 		return config.SaveAtomic(cfgPath, mgr.Config())
 	}
+
+	var mountMu sync.Mutex
+	mountedLetters := make(map[string]bool)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/health", func(w http.ResponseWriter, _ *http.Request) {
@@ -167,6 +189,23 @@ func main() {
 				c.GlobalProxy = *patch.GlobalProxy
 			}
 		})
+		// Если изменился общий прокси, пересобираем провайдеры аккаунтов без собственного прокси.
+		if patch.GlobalProxy != nil {
+			for _, acct := range updated.Accounts {
+				if acct.Proxy.Enabled {
+					continue
+				}
+				secret := ""
+				if acct.SecretRef != "" {
+					if s, err := vault.Get(acct.SecretRef); err == nil {
+						secret = s
+					}
+				}
+				if p, err := buildWithGlobalProxy(acct, secret); err == nil {
+					mgr.RegisterAccount(acct, p)
+				}
+			}
+		}
 		if err := persist(); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
@@ -196,14 +235,19 @@ func main() {
 				writeErr(w, http.StatusBadRequest, "некорректный JSON")
 				return
 			}
-			folder := strings.TrimSpace(body.FolderName)
-			if folder == "" || strings.ContainsAny(folder, `/\:*?"<>|`) {
-				writeErr(w, http.StatusBadRequest, "укажите корректное имя папки (без \\ / : * ? \" < > |)")
-				return
-			}
 			driveID := strings.TrimSpace(body.DriveID)
 			if driveID == "" {
 				driveID = "drv-z"
+			}
+			folder := strings.TrimSpace(body.FolderName)
+			groupPath := strings.TrimSpace(body.GroupPath)
+			if err := mgr.CheckFolderConflict(driveID, groupPath, folder, ""); err != nil {
+				if errors.Is(err, provider.ErrConflict) {
+					writeErr(w, http.StatusConflict, "папка с таким именем уже существует в этой группе")
+				} else {
+					writeErr(w, http.StatusBadRequest, "укажите корректное имя папки (без \\ / : * ? \" < > |)")
+				}
+				return
 			}
 			endpoint := strings.TrimSpace(body.Endpoint)
 			if endpoint == "" {
@@ -227,7 +271,7 @@ func main() {
 				Endpoint:       endpoint,
 				Username:       strings.TrimSpace(body.Username),
 				FolderName:     folder,
-				GroupPath:      strings.TrimSpace(body.GroupPath),
+				GroupPath:      groupPath,
 				DriveID:        driveID,
 				Enabled:        true,
 				Hidden:         false,
@@ -237,7 +281,7 @@ func main() {
 				Proxy:          body.Proxy,
 				SecretRef:      secretRef,
 			}
-			prov, err := registry.Build(acct, body.Password)
+			prov, err := buildWithGlobalProxy(acct, body.Password)
 			if err != nil {
 				writeErr(w, http.StatusBadRequest, err.Error())
 				return
@@ -290,16 +334,20 @@ func main() {
 			writeErr(w, http.StatusNotFound, "аккаунт не найден")
 			return
 		}
-		if body.FolderName != nil && strings.TrimSpace(*body.FolderName) != acct.FolderName {
-			if err := mgr.RenameFolder(acct.ID, *body.FolderName); err != nil {
-				writeErr(w, http.StatusBadRequest, err.Error())
-				return
-			}
-			acct.FolderName = strings.TrimSpace(*body.FolderName)
+		nextFolder := acct.FolderName
+		if body.FolderName != nil {
+			nextFolder = strings.TrimSpace(*body.FolderName)
 		}
+		nextGroup := acct.GroupPath
 		if body.GroupPath != nil {
-			acct.GroupPath = strings.TrimSpace(*body.GroupPath)
+			nextGroup = strings.TrimSpace(*body.GroupPath)
 		}
+		if err := mgr.CheckFolderConflict(acct.DriveID, nextGroup, nextFolder, acct.ID); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		acct.FolderName = nextFolder
+		acct.GroupPath = nextGroup
 		if body.Endpoint != nil {
 			acct.Endpoint = strings.TrimSpace(*body.Endpoint)
 		}
@@ -340,7 +388,7 @@ func main() {
 				secret = s
 			}
 		}
-		prov, err := registry.Build(acct, secret)
+		prov, err := buildWithGlobalProxy(acct, secret)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -406,12 +454,12 @@ func main() {
 	})
 
 	mux.HandleFunc("/api/files", func(w http.ResponseWriter, r *http.Request) {
-		p := path.Clean("/" + strings.TrimSpace(r.URL.Query().Get("path")))
-		if p == "/" {
-			writeJSON(w, http.StatusOK, mgr.ListRoot("drv-z"))
-			return
+		driveID := strings.TrimSpace(r.URL.Query().Get("drive"))
+		if driveID == "" {
+			driveID = "drv-z"
 		}
-		entries, err := mgr.ListDir(r.Context(), p)
+		p := path.Clean("/" + strings.TrimSpace(r.URL.Query().Get("path")))
+		entries, err := mgr.ListDirForDrive(r.Context(), driveID, p)
 		if err != nil {
 			writeErr(w, http.StatusBadGateway, err.Error())
 			return
@@ -425,13 +473,17 @@ func main() {
 			return
 		}
 		var body struct {
-			Path string `json:"path"`
+			DriveID string `json:"drive_id"`
+			Path    string `json:"path"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeErr(w, http.StatusBadRequest, "некорректный JSON")
 			return
 		}
-		if err := mgr.Mkdir(r.Context(), body.Path); err != nil {
+		if body.DriveID == "" {
+			body.DriveID = "drv-z"
+		}
+		if err := mgr.MkdirForDrive(r.Context(), body.DriveID, body.Path); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -444,13 +496,17 @@ func main() {
 			return
 		}
 		var body struct {
-			Path string `json:"path"`
+			DriveID string `json:"drive_id"`
+			Path    string `json:"path"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeErr(w, http.StatusBadRequest, "некорректный JSON")
 			return
 		}
-		if err := mgr.DeleteFile(r.Context(), body.Path); err != nil {
+		if body.DriveID == "" {
+			body.DriveID = "drv-z"
+		}
+		if err := mgr.DeleteFileForDrive(r.Context(), body.DriveID, body.Path); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -463,6 +519,7 @@ func main() {
 			return
 		}
 		var body struct {
+			DriveID    string `json:"drive_id"`
 			LocalFile  string `json:"local_file"`
 			RemotePath string `json:"remote_path"`
 		}
@@ -470,12 +527,32 @@ func main() {
 			writeErr(w, http.StatusBadRequest, "некорректный JSON")
 			return
 		}
-		data, err := os.ReadFile(body.LocalFile)
+		if body.DriveID == "" {
+			body.DriveID = "drv-z"
+		}
+		// Потоковая отправка с диска без загрузки всего файла в оперативную память.
+		f, err := os.Open(body.LocalFile)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, fmt.Sprintf("не удалось прочитать файл: %v", err))
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("не удалось открыть файл: %v", err))
 			return
 		}
-		entry, err := mgr.WriteFile(r.Context(), body.RemotePath, data)
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("не удалось прочитать размер файла: %v", err))
+			return
+		}
+		hasher := sha256.New()
+		if _, err := io.Copy(hasher, f); err != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("ошибка чтения файла: %v", err))
+			return
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		sum := hex.EncodeToString(hasher.Sum(nil))
+		entry, err := mgr.WriteFileStreamForDrive(r.Context(), body.DriveID, body.RemotePath, f, info.Size(), sum, body.LocalFile)
 		if err != nil {
 			writeErr(w, http.StatusBadGateway, err.Error())
 			return
@@ -546,11 +623,17 @@ func main() {
 				writeErr(w, http.StatusBadRequest, err.Error())
 				return
 			}
+			mountMu.Lock()
+			mountedLetters[letter] = true
+			mountMu.Unlock()
 		} else {
 			if err := unmountVirtualDrive(letter); err != nil {
 				writeErr(w, http.StatusBadRequest, err.Error())
 				return
 			}
+			mountMu.Lock()
+			delete(mountedLetters, letter)
+			mountMu.Unlock()
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"letter":  letter,
@@ -589,8 +672,30 @@ func main() {
 	mux.Handle("/dav", http.StripPrefix("/dav", dav.Handler()))
 	mux.Handle("/dav/", http.StripPrefix("/dav", dav.Handler()))
 
+	httpServer := &http.Server{
+		Addr:    listenAddr,
+		Handler: mux,
+	}
+
+	// Корректно отключаем смонтированные диски при завершении (SIGINT / SIGTERM), чтобы буква Z: не зависала.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		mountMu.Lock()
+		for letter := range mountedLetters {
+			_ = unmountVirtualDrive(letter)
+		}
+		mountMu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpServer.Shutdown(ctx)
+	}()
+
 	log.Printf("Ядро «Единый Диск» запущено: http://%s (WebDAV: http://%s/dav/)", listenAddr, listenAddr)
-	log.Fatal(http.ListenAndServe(listenAddr, mux))
+	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

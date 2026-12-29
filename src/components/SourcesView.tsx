@@ -2,11 +2,21 @@ import { useMemo, useState } from 'react';
 import JSZip from 'jszip';
 import { Check, Copy, Download, FileCode2, FolderArchive } from 'lucide-react';
 
-const RAW_FILES = import.meta.glob<string>('/native/**/*', {
-  query: '?raw',
-  import: 'default',
-  eager: true,
-});
+const RAW_FILES = import.meta.glob<string>(
+  [
+    '/native/**/*',
+    '!/native/build/**',
+    '!/native/dist/**',
+    '!/native/**/build/**',
+    '!/native/**/.dart_tool/**',
+    '!/native/**/*.{exe,zip,apk,aab,aar,dll,so}',
+  ],
+  {
+    query: '?raw',
+    import: 'default',
+    eager: true,
+  },
+);
 
 interface SourceEntry {
   path: string;

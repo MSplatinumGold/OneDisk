@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
@@ -62,6 +63,14 @@ func NewWebDAVAdapter(acct config.AccountConfig, secret string) (provider.Storag
 	}
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = (&net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+	transport.TLSHandshakeTimeout = 15 * time.Second
+	transport.ResponseHeaderTimeout = 30 * time.Second
+	transport.IdleConnTimeout = 90 * time.Second
+
 	if acct.Proxy.Enabled && strings.TrimSpace(acct.Proxy.Address) != "" {
 		scheme := strings.ToLower(strings.TrimSpace(acct.Proxy.Protocol))
 		if scheme == "" {
@@ -87,9 +96,9 @@ func NewWebDAVAdapter(acct config.AccountConfig, secret string) (provider.Storag
 		endpoint: endpoint,
 		username: username,
 		password: secret,
+		// Без общего Timeout на http.Client, чтобы большие загрузки/скачивания не обрывались через 60 сек.
 		client: &http.Client{
 			Transport: transport,
-			Timeout:   60 * time.Second,
 		},
 	}, nil
 }
@@ -163,6 +172,7 @@ type davProp struct {
 	DisplayName   string          `xml:"displayname"`
 	ContentLength string          `xml:"getcontentlength"`
 	LastModified  string          `xml:"getlastmodified"`
+	ETag          string          `xml:"getetag"`
 	ResourceType  davResourceType `xml:"resourcetype"`
 	QuotaUsed     string          `xml:"quota-used-bytes"`
 	QuotaAvail    string          `xml:"quota-available-bytes"`
@@ -210,8 +220,9 @@ func extractOKProp(r davResponse) (davProp, bool) {
 }
 
 func decodeHrefPath(href string) string {
+	// url.Parse уже декодирует percent-encoding в u.Path ровно один раз.
 	if u, err := url.Parse(href); err == nil {
-		href = u.Path
+		return path.Clean("/" + strings.TrimPrefix(u.Path, "/"))
 	}
 	decoded, err := url.PathUnescape(href)
 	if err != nil {
@@ -225,19 +236,19 @@ func endpointBasePath(endpoint string) string {
 	if err != nil {
 		return ""
 	}
-	base := strings.TrimRight(u.Path, "/")
-	return base
+	return strings.TrimRight(u.Path, "/")
 }
 
 func relativeFromHref(endpoint string, href string) string {
 	full := decodeHrefPath(href)
 	base := endpointBasePath(endpoint)
-	if base != "" && strings.HasPrefix(full, base) {
-		rel := strings.TrimPrefix(full, base)
-		if rel == "" {
+	if base != "" {
+		if full == base {
 			return "/"
 		}
-		return path.Clean("/" + rel)
+		if strings.HasPrefix(full, base+"/") {
+			return path.Clean("/" + strings.TrimPrefix(full, base+"/"))
+		}
 	}
 	return full
 }
@@ -294,6 +305,7 @@ func (w *WebDAVAdapter) List(ctx context.Context, remotePath string) ([]provider
     <D:displayname/>
     <D:getcontentlength/>
     <D:getlastmodified/>
+    <D:getetag/>
     <D:resourcetype/>
   </D:prop>
 </D:propfind>`
@@ -330,6 +342,7 @@ func (w *WebDAVAdapter) List(ctx context.Context, remotePath string) ([]provider
 			IsDir:     isDir,
 			Size:      size,
 			ModTime:   parseDAVTime(prop.LastModified),
+			ETag:      strings.TrimSpace(prop.ETag),
 			AccountID: w.acct.ID,
 		})
 	}
@@ -343,6 +356,7 @@ func (w *WebDAVAdapter) Stat(ctx context.Context, remotePath string) (provider.E
     <D:displayname/>
     <D:getcontentlength/>
     <D:getlastmodified/>
+    <D:getetag/>
     <D:resourcetype/>
   </D:prop>
 </D:propfind>`
@@ -373,6 +387,7 @@ func (w *WebDAVAdapter) Stat(ctx context.Context, remotePath string) (provider.E
 		IsDir:     isDir,
 		Size:      size,
 		ModTime:   parseDAVTime(prop.LastModified),
+		ETag:      strings.TrimSpace(prop.ETag),
 		AccountID: w.acct.ID,
 	}, nil
 }
