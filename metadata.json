@@ -1,0 +1,6 @@
+{
+  "name": "Единый Диск",
+  "description": "Интерактивный прототип интерфейса (Windows и Android) и исходный проект нативного приложения на Go и Flutter для объединения облачных дисков.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

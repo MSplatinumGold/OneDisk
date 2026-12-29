@@ -1,0 +1,35 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="app.onedisk.android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!--
+      При обновлении APK поверх старой версии (одинаковый package + подпись + растущий versionCode)
+      Android автоматически сохраняет filesDir (config.json, journal.json) и записи Android Keystore.
+      allowBackup="false" гарантирует, что токены не утекут в стороннее облачное резервное копирование.
+    -->
+    <application
+        android:label="Единый Диск"
+        android:allowBackup="false"
+        android:fullBackupContent="false"
+        android:usesCleartextTraffic="true">
+
+        <!-- Системный провайдер Storage Access Framework (SAF):
+             показывает подключённые облака как папки прямо в приложении «Файлы». -->
+        <provider
+            android:name=".OneDiskDocumentsProvider"
+            android:authorities="app.onedisk.android.documents"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
+
+    </application>
+</manifest>
