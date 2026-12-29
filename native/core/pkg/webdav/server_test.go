@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -14,6 +15,14 @@ import (
 	"onedisk/pkg/provider"
 	"onedisk/pkg/webdav"
 )
+
+func encodeTarget(rawPath string) string {
+	parts := strings.Split(strings.TrimPrefix(rawPath, "/"), "/")
+	for i, p := range parts {
+		parts[i] = url.PathEscape(p)
+	}
+	return "/" + strings.Join(parts, "/")
+}
 
 func setupServer(t *testing.T) (*webdav.Server, *manager.Manager) {
 	t.Helper()
@@ -33,7 +42,7 @@ func setupServer(t *testing.T) (*webdav.Server, *manager.Manager) {
 
 func TestWebDAVRootIsReadOnly(t *testing.T) {
 	srv, _ := setupServer(t)
-	req := httptest.NewRequest(http.MethodPut, "/нельзя.txt", bytes.NewReader([]byte("test")))
+	req := httptest.NewRequest(http.MethodPut, encodeTarget("/нельзя.txt"), bytes.NewReader([]byte("test")))
 	res := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(res, req)
 	if res.Code != http.StatusForbidden {
@@ -62,8 +71,9 @@ func TestWebDAVPropfindListsCyrillicFolder(t *testing.T) {
 func TestWebDAVPutAndRangeStreaming(t *testing.T) {
 	srv, _ := setupServer(t)
 	payload := []byte("0123456789ABCDEF-video-chunk")
+	target := encodeTarget("/Яндекс Фото/клип.mp4")
 
-	putReq := httptest.NewRequest(http.MethodPut, "/Яндекс Фото/клип.mp4", bytes.NewReader(payload))
+	putReq := httptest.NewRequest(http.MethodPut, target, bytes.NewReader(payload))
 	putRes := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(putRes, putReq)
 	if putRes.Code != http.StatusCreated {
@@ -71,7 +81,7 @@ func TestWebDAVPutAndRangeStreaming(t *testing.T) {
 	}
 
 	// Запрос диапазона байт для перемотки видео без полного скачивания.
-	getReq := httptest.NewRequest(http.MethodGet, "/Яндекс Фото/клип.mp4", nil)
+	getReq := httptest.NewRequest(http.MethodGet, target, nil)
 	getReq.Header.Set("Range", "bytes=10-15")
 	getRes := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(getRes, getReq)
